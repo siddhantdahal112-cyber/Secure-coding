@@ -1,0 +1,213 @@
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+use std::fmt;
+
+#[derive(Debug)]
+enum BackupError {
+    IoError(io::Error),
+    InvalidInput,
+    FileExists,
+    FileNotFound,
+    UserCancelled,
+    TimeError(String),
+}
+
+impl fmt::Display for BackupError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            BackupError::IoError(e) => write!(f, "IO error: {}", e),
+            BackupError::InvalidInput => write!(f, "Invalid input provided"),
+            BackupError::FileExists => write!(f, "File already exists"),
+            BackupError::FileNotFound => write!(f, "File not found"),
+            BackupError::UserCancelled => write!(f, "Operation cancelled by user"),
+            BackupError::TimeError(e) => write!(f, "Time error: {}", e),
+        }
+    }
+}
+
+impl From<io::Error> for BackupError {
+    fn from(err: io::Error) -> BackupError {
+        BackupError::IoError(err)
+    }
+}
+
+impl From<std::time::SystemTimeError> for BackupError {
+    fn from(err: std::time::SystemTimeError) -> BackupError {
+        BackupError::TimeError(err.to_string())
+    }
+}
+
+fn log_action(action: &str) -> Result<(), BackupError> {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)?
+        .as_secs();
+    
+    let log_entry = format!("[{}] {}\n", timestamp, action);
+    
+    let mut log_file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("logfile.txt")?;
+    
+    log_file.write_all(log_entry.as_bytes())?;
+    Ok(())
+}
+
+fn backup_file(filename: &str) -> Result<(), BackupError> {
+    let source_path = Path::new(filename);
+    if !source_path.exists() {
+        return Err(BackupError::FileNotFound);
+    }
+    
+    let backup_filename = format!("{}.bak", filename);
+    let backup_path = Path::new(&backup_filename);
+    if backup_path.exists() {
+        return Err(BackupError::FileExists);
+    }
+    
+    let mut source_file = fs::File::open(source_path)?;
+    let mut backup_file = fs::File::create(backup_path)?;
+    
+    let mut buffer = vec![0; 4096];
+    loop {
+        let bytes_read = source_file.read(&mut buffer)?;
+        if bytes_read == 0 {
+            break;
+        }
+        backup_file.write_all(&buffer[..bytes_read])?;
+    }
+    
+    println!("Backup created: {}", backup_filename);
+    log_action(&format!("Backup created for: {}", filename))?;
+    Ok(())
+}
+
+fn restore_file(filename: &str) -> Result<(), BackupError> {
+    let backup_filename = format!("{}.bak", filename);
+    let backup_path = Path::new(&backup_filename);
+    if !backup_path.exists() {
+        return Err(BackupError::FileNotFound);
+    }
+    
+    let target_path = Path::new(filename);
+    if target_path.exists() {
+        println!("Warning: {} already exists. Overwrite? (yes/no):", filename);
+        let mut input = String::new();
+        io::stdin().read_line(&mut input)?;
+        if input.trim().to_lowercase() != "yes" {
+            return Err(BackupError::UserCancelled);
+        }
+    }
+    
+    let mut backup_file = fs::File::open(backup_path)?;
+    let mut target_file = fs::File::create(target_path)?;
+    
+    let mut buffer = vec![0; 4096];
+    loop {
+        let bytes_read = backup_file.read(&mut buffer)?;
+        if bytes_read == 0 {
+            break;
+        }
+        target_file.write_all(&buffer[..bytes_read])?;
+    }
+    
+    println!("File restored from: {}", backup_filename);
+    log_action(&format!("File restored: {}", filename))?;
+    Ok(())
+}
+
+fn delete_file(filename: &str) -> Result<(), BackupError> {
+    let path = Path::new(filename);
+    if !path.exists() {
+        return Err(BackupError::FileNotFound);
+    }
+    
+    println!("Are you sure you want to delete {}? (yes/no):", filename);
+    let mut input = String::new();
+    io::stdin().read_line(&mut input)?;
+    
+    if input.trim().to_lowercase() == "yes" {
+        fs::remove_file(path)?;
+        println!("File deleted: {}", filename);
+        log_action(&format!("File deleted: {}", filename))?;
+        Ok(())
+    } else {
+        Err(BackupError::UserCancelled)
+    }
+}
+
+fn sanitize_filename(input: &str) -> Result<String, BackupError> {
+    if input.is_empty() {
+        return Err(BackupError::InvalidInput);
+    }
+    
+    // Prevent directory traversal
+    if input.contains("..") || input.contains('/') || input.contains('\\') {
+        return Err(BackupError::InvalidInput);
+    }
+    
+    // Prevent control characters
+    if input.chars().any(|c| c.is_control()) {
+        return Err(BackupError::InvalidInput);
+    }
+    
+    Ok(input.to_string())
+}
+
+fn main() {
+    println!("File Backup Utility");
+    
+    // Get filename
+    let filename = loop {
+        println!("Please enter your file name (or 'quit' to exit):");
+        let mut input = String::new();
+        if io::stdin().read_line(&mut input).is_err() {
+            println!("Error reading input");
+            continue;
+        }
+        
+        let input = input.trim();
+        if input.eq_ignore_ascii_case("quit") {
+            return;
+        }
+        
+        match sanitize_filename(input) {
+            Ok(name) => break name,
+            Err(e) => println!("Invalid filename: {}", e),
+        }
+    };
+    
+    // Get command
+    let command = loop {
+        println!("Please enter your command (backup, restore, delete):");
+        let mut input = String::new();
+        if io::stdin().read_line(&mut input).is_err() {
+            println!("Error reading input");
+            continue;
+        }
+        
+        match input.trim().to_lowercase().as_str() {
+            "backup" | "restore" | "delete" => break input.trim().to_string(),
+            _ => println!("Unknown command. Please enter backup, restore, or delete."),
+        }
+    };
+    
+    // Execute command
+    match command.as_str() {
+        "backup" => match backup_file(&filename) {
+            Ok(_) => (),
+            Err(e) => println!("Backup failed: {}", e),
+        },
+        "restore" => match restore_file(&filename) {
+            Ok(_) => (),
+            Err(e) => println!("Restore failed: {}", e),
+        },
+        "delete" => match delete_file(&filename) {
+            Ok(_) => (),
+            Err(e) => println!("Delete failed: {}", e),
+        },
+        _ => unreachable!(),
+    }
+}
